@@ -15,12 +15,24 @@ from .rules import RULES
 
 
 def _parse_thresholds(items: list[str]) -> dict[str, float]:
+    import math
+
     out = {}
     for it in items:
         k, _, v = it.partition("=")
+        k = k.strip()
         if not v:
-            raise SystemExit(f"--set expects KEY=VALUE, got {it!r}")
-        out[k.strip()] = float(v)
+            raise SystemExit(f"--set expects RULE.key=VALUE, got {it!r}")
+        rid, dot, name = k.partition(".")
+        if not dot or not name or rid.upper() not in RULES:
+            raise SystemExit(f"--set: {k!r} is not RULE.key for a known rule (e.g. S01.per250)")
+        try:
+            val = float(v)
+        except ValueError:
+            raise SystemExit(f"--set: {k} needs a number, got {v!r}") from None
+        if not math.isfinite(val) or val <= 0:
+            raise SystemExit(f"--set: {k} must be a positive number, got {v}")
+        out[f"{rid.upper()}.{name}"] = val
     return out
 
 
@@ -56,16 +68,44 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--llm-backend", choices=["api", "claude"], default="api",
                    help="'api' uses the Anthropic SDK (default); 'claude' shells out to `claude -p` and needs no API key.")
     g.add_argument("--no-review", action="store_true", help="Don't ask the LLM to review local findings.")
+    f = p.add_argument_group("De-slop edits (local, verified; see `ai-isms --help`)")
+    f.add_argument("--suggest", action="store_true",
+                   help="Print a unified diff of safe mechanical edits (wordy phrases, empty lead-ins, praise, "
+                        "sign-offs). Each edit is re-scanned and must keep every number, URL, code span and negation.")
+    f.add_argument("--apply", action="store_true", help="Write those edits back to the input files.")
     p.add_argument("--fail-above", type=float, metavar="SCORE", help="Exit with status 2 if an overall score exceeds SCORE (for CI).")
     p.add_argument("--list-rules", action="store_true", help="Print the rule catalog and exit.")
+    p.add_argument("--llm-guide", action="store_true",
+                   help="Print the guide that tells an LLM how to de-slop a text by hand (uses -p if given), and exit. "
+                        "`ai-isms serve` serves it over HTTP at /llm.")
     p.add_argument("--version", action="version", version=f"ai-isms {__version__}")
     return p
 
 
+def _serve(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(prog="ai-isms serve",
+                                description="Serve the de-slop guide for LLMs at /llm (text/plain).")
+    p.add_argument("--host", default="127.0.0.1", help="Interface to bind (default 127.0.0.1; 0.0.0.0 for all).")
+    p.add_argument("--port", type=int, default=8000, help="Port (default 8000; 0 picks a free one).")
+    a = p.parse_args(argv)
+    from .server import serve
+
+    return serve(a.host, a.port)
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["serve"]:
+        return _serve(argv[1:])
     args = build_parser().parse_args(argv)
     if args.list_rules:
         print(_list_rules())
+        return 0
+    if args.llm_guide:
+        from .guide import llm_guide
+
+        explicit = any(a in ("-p", "--profile") or a.startswith("--profile=") for a in argv)
+        print(llm_guide(args.profile if explicit else None), end="")
         return 0
 
     llm_opts = None
@@ -93,6 +133,29 @@ def main(argv: list[str] | None = None) -> int:
             text, name = path.read_text(encoding="utf-8", errors="replace"), path.name
         if not text.strip():
             print(f"ai-isms: {name} is empty", file=sys.stderr)
+            continue
+
+        if args.suggest or args.apply:
+            from .fix import deslop
+
+            res = deslop(text, profile=args.profile, disabled=disabled, only=only, thresholds=thresholds)
+            diff = res.diff(name)
+            if args.suggest:
+                print(diff or f"ai-isms: no safe edits for {name}", end="" if diff else "\n")
+            b, a = res.before.scores["overall"], res.after.scores["overall"]
+            summary = (f"{name}: {len(res.applied)} edit(s)" + (f", {len(res.rejected)} rejected" if res.rejected else "")
+                       + (f"; score {b} → {a}" if b is not None and a is not None else ""))
+            print(summary, file=sys.stderr)
+            for e, why in res.rejected:
+                print(f"  skipped {e.rule_id} “{e.original.strip()}”: {why}", file=sys.stderr)
+            for e, rules in res.exposed:
+                print(f"  removing “{e.original.strip()}” exposes {rules}: the filler was hiding it", file=sys.stderr)
+            if args.apply:
+                if src == "-":
+                    print("ai-isms: --apply needs a file, not stdin; use --suggest", file=sys.stderr)
+                    return 1
+                if res.applied:
+                    Path(src).write_text(res.text, encoding="utf-8")
             continue
 
         report = analyze(text, profile=args.profile, disabled=disabled, only=only, thresholds=thresholds,

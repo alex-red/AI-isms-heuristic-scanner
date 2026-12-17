@@ -1,6 +1,7 @@
 """Genre profiles: per-rule severity multipliers and threshold overrides.
 
-A multiplier of 0 disables a rule for that genre. Thresholds use the
+A multiplier scales a finding's points (how much it costs in this genre); it does not change
+the matched severity or confidence. A multiplier of 0 disables a rule for that genre. Thresholds use the
 ``RULE.key`` names read by rules via ``ctx.t()``.
 """
 
@@ -24,7 +25,8 @@ PROFILES: dict[str, dict] = {
     },
     "academic": {
         "description": "Papers and reports. Hedging and recaps are conventional; hype and familiarity are not.",
-        "scale": {"T05": 0.4, "D03": 0.5, "L05": 0.6, "D04": 0.7, "T06": 1.5, "T03": 1.4, "C05": 1.2},
+        # L07's list was mined from PR descriptions; "premise", "falsifiable", "empirically" are ordinary here.
+        "scale": {"T05": 0.4, "D03": 0.5, "L05": 0.6, "D04": 0.7, "T06": 1.5, "T03": 1.4, "C05": 1.2, "L07": 0.3},
         "thresholds": {"S03.cv": 0.3},
     },
     "marketing": {
@@ -35,7 +37,7 @@ PROFILES: dict[str, dict] = {
     "creative": {
         "description": "Fiction and personal essays. Rhythm, metaphor and fragments are craft choices here.",
         "scale": {"S02": 0.4, "R03": 0.5, "L06": 0.5, "S03": 0.7, "T02": 0.7, "C04": 0.5, "T03": 0.6, "S01": 0.6,
-                  "C01": 0.6, "C06": 0.5, "R02": 0.7},
+                  "C01": 0.6, "C06": 0.5, "R02": 0.7, "L07": 0.5, "R07": 0.7},
         "thresholds": {"S01.per250": 5.0},
     },
     "casual": {

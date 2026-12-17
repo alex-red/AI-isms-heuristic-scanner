@@ -45,7 +45,7 @@ def c01(doc: Document, ctx: Context) -> list[Finding]:
             continue
         abstract = abstract_words(s)
         if specifics(doc, s) == 0 and len(abstract) >= ctx.t("C01.min_abstract", 3):
-            verbs = bool(_VAGUE_VERBS.search(s.text))
+            verbs = bool(_VAGUE_VERBS.search(doc.masked_text(s)))
             out.append(make(
                 "C01", [(s.start, s.end)], scope="sentence",
                 severity=4 if len(abstract) >= 5 else 3,
@@ -56,7 +56,8 @@ def c01(doc: Document, ctx: Context) -> list[Finding]:
 
 
 _COPULA_SPLIT = re.compile(r"\s+(?:because|which means|meaning that|so that|so|since|as a result|therefore)\s+", re.I)
-_IMPORTANCE = {"important", "matter", "matters", "crucial", "essential", "vital", "key", "significant", "critical", "valuable"}
+# Stems (see text.stem) of words that only assert importance. "key" is left out: API keys, map keys.
+_IMPORTANCE = {"important", "matter", "crucial", "essential", "vital", "significant", "critical", "valuable"}
 
 
 @rule(
@@ -68,7 +69,7 @@ _IMPORTANCE = {"important", "matter", "matters", "crucial", "essential", "vital"
 def c02(doc: Document, ctx: Context) -> list[Finding]:
     out = []
     for s in _prose(doc):
-        t = s.text
+        t = doc.masked_text(s)
         if re.search(r"\bit is what it is\b", t, re.I):
             out.append(make("C02", [(s.start, s.end)], confidence=0.7, scope="sentence"))
             continue
@@ -94,7 +95,8 @@ _SWEEP = compile_phrases(SWEEPING)
 
 @rule(
     "C03", "Unsupported sweeping claim", CAT, 4,
-    "Grand claims (\"changes everything\", \"unprecedented\", \"the future of work\") with no support in the surrounding text.",
+    "Grand claims (\"changes everything\", \"unprecedented\", \"the future of work\"). Severity drops when the same "
+    "sentence carries a number, name, example or code; support elsewhere in the text is not checked.",
     "Scope the claim and back it with a number, source or example, or soften it to what you can show.",
     "substantiate", "semantic-local",
 )
@@ -193,4 +195,39 @@ def c07(doc: Document, ctx: Context) -> list[Finding]:
         concrete = s is not None and specifics(doc, s) > 0
         out.append(make("C07", [(m.start(), m.end())], severity=2 if concrete else 3,
                         confidence=0.35 if concrete else 0.6))
+    return out
+
+
+_ATTRIBUTION = re.compile(
+    r"\b(?:(?:many|some|most|several|various|numerous|leading)\s+)?"
+    r"(?:experts|researchers|scientists|scholars|analysts|observers|critics|commentators|historians|studies|"
+    r"research|surveys|reports|sources|industry\s+(?:experts|leaders|insiders|observers))\s+"
+    r"(?:have\s+)?(?:say|says|said|suggest|suggests|suggested|show|shows|shown|believe|believes|argue|argues|"
+    r"note|notes|noted|agree|agrees|indicate|indicates|claim|claims|point\s+out|warn|warns)\b"
+    r"|\b(?:it\s+is|it['’]s)\s+(?:widely|generally|often|commonly)\s+(?:believed|accepted|said|argued|agreed|"
+    r"recognized|acknowledged)\b"
+    r"|\b(?:according\s+to|as\s+noted\s+by)\s+(?:experts|researchers|many|some|studies|sources|analysts)\b",
+    re.I,
+)
+_CITATION = re.compile(r"\[\d+\]|\[\^[^\]]+\]|\(\s*[A-Z][\w\-]+(?:\s+et al\.)?,?\s+\d{4}[a-z]?\s*\)|\bet al\.")
+
+
+@rule(
+    "C08", "Vague attribution", CAT, 3,
+    "A claim credited to unnamed authorities (\"experts say\", \"studies show\", \"it is widely believed\") with no "
+    "source, name, number or citation in the sentence. Listed among the signs of AI writing by Wikipedia editors.",
+    "Name the source and what it found, or state the claim as your own and support it.",
+    "substantiate", "pattern",
+)
+def c08(doc: Document, ctx: Context) -> list[Finding]:
+    out = []
+    for m in doc.finditer(_ATTRIBUTION, prose_only=True):
+        s = doc.sentence_at(m.start())
+        if s is None or _CITATION.search(doc.text[s.start:s.end]) or doc.concrete_in(s.start, s.end):
+            continue
+        sourced = specifics(doc, s) > 0
+        out.append(make("C08", [(m.start(), m.end())], severity=2 if sourced else 3,
+                        confidence=0.45 if sourced else 0.75,
+                        evidence="The sentence names something concrete; check that it is the source."
+                        if sourced else "No source, name, number or citation in the sentence."))
     return out

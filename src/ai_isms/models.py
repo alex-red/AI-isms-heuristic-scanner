@@ -71,7 +71,8 @@ class Finding:
     evidence: str = ""
     # Filled in by the merger / LLM review.
     id: str = ""
-    weight: float = 1.0  # dedup factor applied in scoring
+    weight: float = 1.0  # dedup factor applied in scoring (0 = dismissed or unverified)
+    scale: float = 1.0  # genre-profile multiplier on this finding's points (severity stays as matched)
     related: list[str] = field(default_factory=list)
     review: dict[str, str] | None = None
 

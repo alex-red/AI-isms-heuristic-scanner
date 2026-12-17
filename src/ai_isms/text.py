@@ -19,13 +19,31 @@ from typing import Iterator
 FENCE_RE = re.compile(r"^(```|~~~)[^\n]*\n.*?^\1[ \t]*$", re.M | re.S)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 URL_RE = re.compile(r"\bhttps?://[^\s)>\]]+|\bwww\.[^\s)>\]]+")
-HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^>\n]{0,200}>")
+# Only real HTML tag names, so generics (`Box<T>`, `Map<K, V>`) and comparisons (`a < b > c`) stay prose.
+_HTML_TAGS = (
+    "a|abbr|article|aside|b|bdi|bdo|blockquote|br|caption|center|cite|code|col|colgroup|dd|del|details|dfn|div|dl|"
+    "dt|em|figcaption|figure|font|footer|h[1-6]|header|hr|i|iframe|img|input|ins|kbd|label|li|main|mark|nav|ol|p|"
+    "picture|pre|q|rp|rt|ruby|s|samp|section|small|source|span|strike|strong|sub|summary|sup|table|tbody|td|tfoot|"
+    "th|thead|tr|tt|u|ul|var|video|wbr"
+)
+HTML_TAG_RE = re.compile(rf"</?(?:{_HTML_TAGS})(?=[\s/>])[^<>\n]{{0,200}}>", re.I)
 MD_LINK_TARGET_RE = re.compile(r"\]\(([^)\s]+)\)")
+# Not rendered as prose: comments (PR templates are full of them), images, GitHub alert markers, entities.
+# An unclosed comment hides the rest of the file only when it opens a line, as in a PR template;
+# a stray "<!--" mid-sentence is literal text.
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->|^[ \t]*<!--.*\Z", re.S | re.M)
+MD_IMAGE_RE = re.compile(r"!\[[^\]\n]*\](?:\([^)\n]*\)|\[[^\]\n]*\])")
+GH_ALERT_RE = re.compile(r"\[![A-Za-z]+\]")
+LINK_DEF_RE = re.compile(r"^[ \t]{0,3}\[(?!\^)[^\]\n]+\]:[ \t]*\S.*$", re.M)  # "[ref]: url" / "[comment]: # (...)"
+TASK_BOX_RE = re.compile(r"^([ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+)(\[[ xX]\])", re.M)  # "- [x] ..." checklists
+HTML_ENTITY_RE = re.compile(r"&(?:[a-zA-Z]{2,8}|#\d{1,6}|#x[0-9a-fA-F]{1,6});")
 
 HEADING_RE = re.compile(r"^(#{1,6})[ \t]+")
 LIST_RE = re.compile(r"^([ \t]*)([-*+•]|\d{1,3}[.)])[ \t]+")
 QUOTE_RE = re.compile(r"^[ \t]*>[ \t]?")
 TABLE_RE = re.compile(r"^[ \t]*\|")
+# GFM delimiter row; tables may omit the outer pipes ("a | b" over ":--|--:").
+TABLE_DELIM_RE = re.compile(r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$")
 HR_RE = re.compile(r"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$")
 
 WORD_RE = re.compile(r"[^\W_](?:[\w’'\-]*[^\W_])?", re.UNICODE)
@@ -135,6 +153,9 @@ class Document:
     word_starts: list[int]  # char offset of every prose word, sorted
     markdown: dict[str, int]
     quoted: list[tuple[int, int]] = field(default_factory=list)  # "quoted" text: mentions, not uses
+    # Masked regions that carry concrete content (code, URLs, link targets). Invisible markup
+    # (comments, entities, checkboxes, alert markers, images) is masked but is not "detail".
+    concrete: list[tuple[int, int]] = field(default_factory=list)
 
     # -- convenience -------------------------------------------------------
     @property
@@ -175,45 +196,75 @@ class Document:
     def __post_init__(self) -> None:
         self._sentence_starts = [s.start for s in self.sentences]
         self._quote_starts = [q[0] for q in self.quoted]
+        self._concrete_starts = [c[0] for c in self.concrete]
+
+    def masked_text(self, s: "Sentence") -> str:
+        """The sentence as rules should read it: code, URLs and markup blanked out."""
+        return self.masked[s.start : s.end]
+
+    def concrete_in(self, a: int, b: int) -> int:
+        """Number of concrete masked regions (code, URLs) starting inside [a, b)."""
+        from bisect import bisect_left
+
+        return bisect_left(self._concrete_starts, b) - bisect_left(self._concrete_starts, a)
 
 
 # ---------------------------------------------------------------------------
 # Masking
 
 
-def _mask(text: str) -> tuple[str, list[tuple[int, int]], list[tuple[int, int]]]:
+def _mask(text: str) -> tuple[str, list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
+    """Blank out non-prose regions. Returns (masked, protected, fences, concrete).
+
+    Order matters: code goes first, so a literal ``<!--`` or ``<b>`` inside backticks is code,
+    not markup.
+    """
     chars = list(text)
     protected: list[tuple[int, int]] = []
+    concrete: list[tuple[int, int]] = []
     fences: list[tuple[int, int]] = []
 
-    def blank(a: int, b: int) -> None:
+    def blank(a: int, b: int, is_concrete: bool) -> None:
         for i in range(a, b):
             if chars[i] != "\n":
                 chars[i] = " "
         protected.append((a, b))
+        if is_concrete:
+            concrete.append((a, b))
 
     for m in FENCE_RE.finditer(text):
         fences.append((m.start(), m.end()))
-        blank(m.start(), m.end())
+        blank(m.start(), m.end(), True)
     interim = "".join(chars)
-    for rx in (INLINE_CODE_RE, URL_RE, HTML_TAG_RE):
+    for rx, is_concrete in (
+        (INLINE_CODE_RE, True), (HTML_COMMENT_RE, False), (LINK_DEF_RE, False), (MD_IMAGE_RE, False),
+        (URL_RE, True), (HTML_TAG_RE, False), (GH_ALERT_RE, False), (HTML_ENTITY_RE, False),
+    ):
         for m in rx.finditer(interim):
-            blank(m.start(), m.end())
+            blank(m.start(), m.end(), is_concrete)
         interim = "".join(chars)
+    for m in TASK_BOX_RE.finditer(interim):
+        blank(m.start(2), m.end(2), False)
     for m in MD_LINK_TARGET_RE.finditer(interim):
-        blank(m.start(1), m.end(1))
+        blank(m.start(1), m.end(1), True)
     protected.sort()
-    return "".join(chars), protected, fences
+    concrete.sort()
+    return "".join(chars), protected, fences, concrete
 
 
 # ---------------------------------------------------------------------------
 # Sentence splitting
 
 
-def split_sentences(masked: str, start: int, end: int) -> list[tuple[int, int]]:
-    """Split masked[start:end] into sentence (start, end) offsets."""
+def split_sentences(masked: str, start: int, end: int, text: str | None = None) -> list[tuple[int, int]]:
+    """Split masked[start:end] into sentence (start, end) offsets.
+
+    ``text`` is the unmasked original; it decides whether the next sentence starts in lowercase,
+    so a sentence opening with inline code (blanked in ``masked``) still starts a new sentence.
+    """
     out: list[tuple[int, int]] = []
     seg = masked[start:end]
+    orig = (text if text is not None else masked)[start:end]
     cur = 0
     for m in _BOUNDARY_RE.finditer(seg):
         punct = m.group(1)
@@ -228,7 +279,7 @@ def split_sentences(masked: str, start: int, end: int) -> list[tuple[int, int]]:
             if len(tok) == 1 and tok.isalpha():  # initials: "J. Smith"
                 continue
         # Do not split if the next non-space char is lowercase (e.g. "e.g. foo").
-        nxt = re.match(r"\s*(\S)", seg[stop:])
+        nxt = re.match(r"\s*(\S)", orig[stop:])
         if nxt and nxt.group(1).islower() and punct != "…":
             continue
         a, b = cur, stop
@@ -276,7 +327,7 @@ def _line_spans(masked: str, a: int, b: int) -> list[tuple[int, int]]:
 
 def parse(text: str) -> Document:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    masked, protected, fences = _mask(text)
+    masked, protected, fences, concrete = _mask(text)
 
     paragraphs: list[Paragraph] = []
     section = 0
@@ -301,10 +352,13 @@ def parse(text: str) -> Document:
             continue
         prose_start: int | None = None
         prose_end = ba
-        for la, lb in _line_spans(masked, ba, bb):
+        lines = _line_spans(masked, ba, bb)
+        pipe_table = any(TABLE_DELIM_RE.match(masked[la:lb]) for la, lb in lines)
+        for la, lb in lines:
             line = masked[la:lb]
             hm, lm, qm = HEADING_RE.match(line), LIST_RE.match(line), QUOTE_RE.match(line)
-            special = hm or lm or TABLE_RE.match(line) or HR_RE.match(line)
+            tm = TABLE_RE.match(line) or (pipe_table and "|" in line)
+            special = hm or lm or tm or HR_RE.match(line)
             if special and prose_start is not None:
                 add("prose", prose_start, prose_end)
                 prose_start = None
@@ -319,7 +373,7 @@ def parse(text: str) -> Document:
                 if re.match(r"\s*(\*\*|__)[^*_\n]{1,60}?(:\1|\1\s*[:—–-])", body):
                     md["bold_lead_items"] += 1
                 add("list_item", la + lm.end(), lb, level=len(lm.group(1).expandtabs(4)) // 2)
-            elif TABLE_RE.match(line):
+            elif tm:
                 md["tables"] += 1
                 add("table", la, lb)
             elif HR_RE.match(line):
@@ -357,7 +411,7 @@ def parse(text: str) -> Document:
     for p in paragraphs:
         if p.kind in ("code", "table"):
             continue
-        spans = [(p.start, p.end)] if p.kind == "heading" else split_sentences(masked, p.start, p.end)
+        spans = [(p.start, p.end)] if p.kind == "heading" else split_sentences(masked, p.start, p.end, text)
         for a, b in spans:
             seg = masked[a:b]
             words = [w.group(0) for w in WORD_RE.finditer(seg)]
@@ -370,4 +424,4 @@ def parse(text: str) -> Document:
             sentences.append(s)
 
     quoted = [(m.start(), m.end()) for m in QUOTED_RE.finditer(masked)]
-    return Document(text, masked, protected, paragraphs, sentences, sorted(word_starts), md, quoted)
+    return Document(text, masked, protected, paragraphs, sentences, sorted(word_starts), md, quoted, concrete)

@@ -229,13 +229,14 @@ def s07(doc: Document, ctx: Context) -> list[Finding]:
         w = [x.lower() for x in s.words[:2]]
         return " ".join(w) if w[0] in ("the", "a", "an") and len(w) > 1 else w[0]
 
-    keys = [key(s) for s in sents]
+    # A number or version ("1.80.6 - ...") opening each line of a changelog is not a stylistic choice.
+    keys = [key(s) if s.words[0][:1].isalpha() else None for s in sents]
     win = int(ctx.t("S07.window", 5))
     need = int(ctx.t("S07.min", 3))
     flagged: dict[str, set[int]] = {}
     for i in range(len(sents)):
         window = range(i, min(i + win, len(sents)))
-        same = [j for j in window if keys[j] == keys[i] and doc.paragraphs[sents[j].para].section == doc.paragraphs[sents[i].para].section]
+        same = [j for j in window if keys[i] and keys[j] == keys[i] and doc.paragraphs[sents[j].para].section == doc.paragraphs[sents[i].para].section]
         if len(same) >= need:
             flagged.setdefault(keys[i], set()).update(same)
     out = []

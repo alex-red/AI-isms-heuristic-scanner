@@ -23,7 +23,7 @@ _VALID = compile_phrases(VALIDATION)
 )
 def t01(doc: Document, ctx: Context) -> list[Finding]:
     out = []
-    for m in doc.finditer(_VALID):
+    for m in doc.finditer(_VALID, prose_only=True):
         s = doc.sentence_at(m.start())
         opening = s is not None and s.index <= 1
         out.append(make("T01", [(m.start(), m.end())], severity=3 if opening else 2, confidence=0.9 if opening else 0.6))

@@ -104,7 +104,7 @@ Top-level keys of interest:
 | `findings` | the list to act on (see below) |
 | `metrics` | sentence length variation, lexical diversity, reading ease and similar |
 | `sentences` | per-sentence contribution: 2 substantive, 1 supporting, 0 non-contributing |
-| `text` | the analysed text; finding offsets index into this string |
+| `text` | the analysed text, exactly as passed in (line endings included); finding offsets index into it |
 
 Each entry in `findings` has:
 
@@ -115,6 +115,7 @@ Each entry in `findings` has:
 - `suggestion` and `action` (`remove`, `clarify`, `consolidate`, `substantiate`, `vary`, `review`)
 - `scope`: `span` or document-level
 - `detector`: `pattern`, `lexical`, `statistical`, `semantic-local` or `llm`
+- `weight`: 1 normally; 0.35 when the same text is already covered by a stronger finding; 0 when an LLM pass dismissed the finding or an LLM finding's quote couldn't be verified. **Skip findings with `weight` 0.**
 - `review`: present only after an LLM pass; may mark a finding as dismissed
 
 Score bands: under 12 Clean, 12-25 Light, 25-45 Noticeable, 45-65 Heavy, 65 and over Saturated. The weights and thresholds are uncalibrated starting points, so use the score to compare drafts, not as a verdict.
@@ -123,7 +124,7 @@ Useful one-liners, assuming `jq`:
 
 ```bash
 jq '.scores | {overall, band, confidence}' report.json
-jq -r '.findings | sort_by(-.severity, -.confidence) | .[:10][] | "\(.rule_id) sev\(.severity) \(.excerpt)\n  -> \(.suggestion)"' report.json
+jq -r '.findings | map(select(.weight > 0)) | sort_by(-.severity, -.confidence) | .[:10][] | "\(.rule_id) sev\(.severity) \(.excerpt)\n  -> \(.suggestion)"' report.json
 jq '.scores.top_rules' report.json
 ```
 
@@ -140,7 +141,8 @@ from ai_isms import analyze
 text = open("TARGET.md", encoding="utf-8").read()
 report = analyze(text, profile="technical")
 print(report.scores["overall"], report.scores["band"])
-for f in sorted(report.findings, key=lambda f: (-f.severity, -f.confidence))[:10]:
+live = [f for f in report.findings if f.weight > 0]   # drop dismissed / unverified findings
+for f in sorted(live, key=lambda f: (-f.severity, -f.confidence))[:10]:
     s = f.spans[0]
     print(f.rule_id, f.severity, repr(text[s.start:s.end]), "->", f.suggestion)
 ```
@@ -159,7 +161,7 @@ ai-isms TARGET.md --llm --json -q > report.json
 
 No API key? Add `--llm-backend claude` to run the pass through `claude -p` with the existing Claude Code login. It needs no `anthropic` package, uses the same `--model` and `--effort` flags, and is slower and a little more expensive per call.
 
-It rates each sentence, adds semantic findings (tautology, circular reasoning, generic advice) and confirms or dismisses local findings. The default model is `claude-haiku-5-5` at `--effort low`; use `--model` and `--effort` to change them. `--no-review` skips the review of local findings. If the API call fails, the local results are still produced and the error is recorded under `llm` in the JSON. A 1,000-word document costs roughly $0.001 with the defaults.
+It rates each sentence, adds semantic findings (tautology, circular reasoning, generic advice) and confirms or dismisses local findings. The default model is `claude-haiku-5-5` at `--effort low`; use `--model` and `--effort` to change them. `--no-review` skips the review of local findings. If the API call fails, the local results are still produced and the error is recorded under `llm` in the JSON. `llm.ok` is true only when every chunk succeeded (`llm.chunks_ok` of `llm.chunks`); `llm.unverified` counts model findings whose quote wasn't in the text, which are shown but not scored. A 1,000-word document costs roughly $0.001 with the defaults.
 
 ## 8. Reporting back to the user
 
@@ -173,7 +175,7 @@ Give the user a short, useful summary rather than the raw JSON:
 
 Do not say the text "was written by AI". The tool does not establish that. Say which patterns were found and how they affect readability.
 
-If the user asked you to fix the text, edit it, then rerun the same command and report the before and after scores. Rewrite to remove the underlying problem (add specifics, cut filler) instead of swapping flagged words for synonyms, which tends to trigger other rules.
+If the user asked you to fix the text, start with `ai-isms TARGET.md --suggest` (add `-p PROFILE`): it prints a diff of mechanical edits that were each verified not to change numbers, code, URLs or negations. Apply them with `--apply` only if the user agrees. Then edit the rest yourself, following `ai-isms --llm-guide -p PROFILE` (the procedure, the fix for each rule id, and a checklist that keeps facts and meaning intact). Rerun the same command and report the before and after scores. Rewrite to remove the underlying problem (add specifics, cut filler) instead of swapping flagged words for synonyms, which tends to trigger other rules.
 
 ## Troubleshooting
 

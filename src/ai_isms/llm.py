@@ -30,7 +30,7 @@ from .text import Document
 DEFAULT_MODEL = "claude-haiku-5-5"
 # USD per million tokens (input, output) for cost estimates in the report.
 PRICING = {"claude-haiku-5-5": (0.10, 0.50), "claude-sonnet-5-5": (2.0, 10.0), "claude-opus-5-5": (4.0, 20.0)}
-SEMANTIC_RULES = ["C01", "C02", "C03", "C04", "C05", "C06", "C07", "D01", "D02", "D03", "D04", "D05", "T02", "T05"]
+SEMANTIC_RULES = ["C01", "C02", "C03", "C04", "C05", "C06", "C07", "C08", "D01", "D02", "D03", "D04", "D05", "T02", "T05"]
 CHUNK_SENTENCES = 120
 
 
@@ -80,15 +80,18 @@ Finally write a 1-2 sentence "summary" of the text's main quality problems (or s
 Be direct and specific; no praise, no hedging."""
 
 
-def _rules_block() -> str:
+def _rules_block(rule_ids: list[str] | None = None) -> str:
     lines = []
-    for rid in SEMANTIC_RULES:
+    for rid in rule_ids if rule_ids is not None else SEMANTIC_RULES:
         m = RULES[rid]
         lines.append(f"   {rid} {m.name}: {m.description}")
     return "\n".join(lines)
 
 
-def _schema() -> dict[str, Any]:
+def _schema(rule_ids: list[str] | None = None) -> dict[str, Any]:
+    if rule_ids is None:
+        rule_ids = SEMANTIC_RULES
+    rule_enum = list(rule_ids) or ["none"]  # an empty enum is invalid JSON Schema
     return {
         "type": "object",
         "properties": {
@@ -110,7 +113,7 @@ def _schema() -> dict[str, Any]:
                 "items": {
                     "type": "object",
                     "properties": {
-                        "rule_id": {"type": "string", "enum": SEMANTIC_RULES},
+                        "rule_id": {"type": "string", "enum": rule_enum},
                         "sentence_ids": {"type": "array", "items": {"type": "integer"}},
                         "quote": {"type": "string"},
                         "severity": {"type": "integer"},
@@ -165,16 +168,44 @@ def _norm(s: str) -> str:
 
 
 def locate_quote(doc: Document, quote: str, sent_idx: list[int]) -> list[Span]:
-    """Find the quote within the cited sentences; fall back to the sentences themselves."""
+    """Find the quote within the cited sentences; fall back to the sentences themselves.
+
+    Use `locate_quote_checked` to learn whether the quote was actually found.
+    """
+    return locate_quote_checked(doc, quote, sent_idx)[0]
+
+
+def _runs(idx: list[int]) -> list[tuple[int, int]]:
+    """Group sentence indices into runs of consecutive ones: [3, 4, 9] -> [(3, 4), (9, 9)]."""
+    out: list[tuple[int, int]] = []
+    for i in sorted(set(idx)):
+        if out and i == out[-1][1] + 1:
+            out[-1] = (out[-1][0], i)
+        else:
+            out.append((i, i))
+    return out
+
+
+def locate_quote_checked(doc: Document, quote: str, sent_idx: list[int]) -> tuple[list[Span], bool]:
+    """Return (spans, verified). The quote is searched only inside the cited sentences (each run of
+    consecutive ones separately, so it can't match an uncited sentence in between). If it isn't
+    there, the cited sentences are returned with verified=False."""
     sents = [doc.sentences[i] for i in sent_idx if 0 <= i < len(doc.sentences)]
     if not sents:
-        return []
-    lo, hi = min(s.start for s in sents), max(s.end for s in sents)
+        return [], False
     q = quote.strip().strip('"“”')
+    for a, b in _runs([s.index for s in sents]):
+        sp = _find_in(doc, q, doc.sentences[a].start, doc.sentences[b].end)
+        if sp:
+            return [sp], True
+    return [Span(s.start, s.end) for s in sents], False
+
+
+def _find_in(doc: Document, q: str, lo: int, hi: int) -> Span | None:
     if q:
         pos = doc.text.find(q, lo, hi)
         if pos != -1:
-            return [Span(pos, pos + len(q))]
+            return Span(pos, pos + len(q))
         # Whitespace/quote-insensitive search via a character map.
         region = doc.text[lo:hi]
         norm_chars, mapping = [], []
@@ -195,11 +226,12 @@ def locate_quote(doc: Document, quote: str, sent_idx: list[int]) -> list[Span]:
         if p != -1 and needle:
             a = lo + mapping[p]
             b = lo + mapping[min(p + len(needle) - 1, len(mapping) - 1)] + 1
-            return [Span(a, b)]
-    return [Span(s.start, s.end) for s in sents]
+            return Span(a, b)
+    return None
 
 
-def _call(client: Any, opts: LLMOptions, system: str, user: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+def _call(client: Any, opts: LLMOptions, system: str, user: str,
+          schema: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     import anthropic
 
     meta: dict[str, Any] = {}
@@ -209,7 +241,7 @@ def _call(client: Any, opts: LLMOptions, system: str, user: str) -> tuple[dict[s
             max_tokens=opts.max_tokens,
             system=system,
             messages=[{"role": "user", "content": user}],
-            output_config={"effort": opts.effort, "format": {"type": "json_schema", "schema": _schema()}},
+            output_config={"effort": opts.effort, "format": {"type": "json_schema", "schema": schema or _schema()}},
         ) as stream:
             msg = stream.get_final_message()
     except anthropic.AuthenticationError:
@@ -237,10 +269,11 @@ def _call(client: Any, opts: LLMOptions, system: str, user: str) -> tuple[dict[s
         return None, meta
 
 
-def _call_cli(opts: LLMOptions, system: str, user: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+def _call_cli(opts: LLMOptions, system: str, user: str,
+              schema: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """Same contract as `_call`, but through `claude -p` with a JSON schema and no tools."""
     cmd = ["claude", "-p", "--model", opts.model, "--effort", opts.effort, "--output-format", "json",
-           "--json-schema", json.dumps(_schema()), "--system-prompt", system, "--tools", "",
+           "--json-schema", json.dumps(schema or _schema()), "--system-prompt", system, "--tools", "",
            "--no-session-persistence", "--disable-slash-commands"]
     try:
         # Run from an empty temp dir so no project CLAUDE.md or settings leak into the request.
@@ -275,7 +308,10 @@ def _call_cli(opts: LLMOptions, system: str, user: str) -> tuple[dict[str, Any] 
     return data, meta
 
 
-def run_llm(doc: Document, local: list[Finding], opts: LLMOptions, *, profile: str) -> LLMResult:
+def run_llm(doc: Document, local: list[Finding], opts: LLMOptions, *, profile: str,
+            allowed: set[str] | None = None) -> LLMResult:
+    """Run the semantic pass. `allowed` limits the rule ids the model may report (the effective
+    --disable / --only / profile selection); None means all semantic rules."""
     result = LLMResult(info={"model": opts.model, "effort": opts.effort, "ok": False, "errors": [], "summary": ""})
     cli = opts.backend == "claude-cli"
     client = None
@@ -287,52 +323,64 @@ def run_llm(doc: Document, local: list[Finding], opts: LLMOptions, *, profile: s
             return result
         client = anthropic.Anthropic()
     result.info["backend"] = opts.backend
-    system = SYSTEM_PROMPT.format(rules=_rules_block())
+    rule_ids = [r for r in SEMANTIC_RULES if allowed is None or r in allowed]
+    system = SYSTEM_PROMPT.format(rules=_rules_block(rule_ids) or "   (none enabled: report no findings)")
+    schema = _schema(rule_ids)
     scored = [s.index for s in doc.sentences if doc.paragraphs[s.para].kind != "heading"]
     if not scored:
         result.info["errors"].append("No sentences to analyze.")
         return result
 
-    by_id = {f.id: f for f in local}
     in_tok = out_tok = 0
     cli_cost = 0.0
     summaries = []
-    for c0 in range(0, len(scored), CHUNK_SENTENCES):
-        chunk = scored[c0:c0 + CHUNK_SENTENCES]
-        lo, hi = doc.sentences[chunk[0]].start, doc.sentences[chunk[-1]].end
+    chunks = [scored[c0:c0 + CHUNK_SENTENCES] for c0 in range(0, len(scored), CHUNK_SENTENCES)]
+    chunks_ok = 0
+    for k, chunk in enumerate(chunks):
+        # Findings before the first scored sentence (on headings) go to the first chunk, the rest
+        # to the chunk where they start, so every local finding is offered for review exactly once.
+        lo = 0 if k == 0 else doc.sentences[chunk[0]].start
+        hi = len(doc.text) if k == len(chunks) - 1 else doc.sentences[chunks[k + 1][0]].start
         chunk_local = [f for f in local if f.spans and lo <= f.spans[0].start < hi] if opts.review_local else []
         message = _build_user_message(doc, chunk, chunk_local, profile)
-        data, meta = _call_cli(opts, system, message) if cli else _call(client, opts, system, message)
+        data, meta = _call_cli(opts, system, message, schema) if cli else _call(client, opts, system, message, schema)
         in_tok += meta.get("input_tokens", 0)
         out_tok += meta.get("output_tokens", 0)
         cli_cost += meta.get("cost_usd") or 0.0
         if data is None:
             result.info["errors"].append(meta.get("error", "unknown error"))
             continue
+        chunks_ok += 1
         valid = set(chunk)
+        reviewable = {f.id: f for f in chunk_local}
         for row in data.get("sentences", []):
             idx = int(row.get("id", 0)) - 1
             if idx in valid:
                 result.contributions[idx] = (max(0, min(2, int(row.get("contribution", 1)))), str(row.get("reason", ""))[:200])
         for row in data.get("findings", []):
             rid = row.get("rule_id")
-            if rid not in RULES:
+            if rid not in RULES or rid not in rule_ids:
                 continue
             idxs = [int(i) - 1 for i in row.get("sentence_ids", []) if int(i) - 1 in valid]
-            spans = locate_quote(doc, str(row.get("quote", "")), idxs)
+            spans, verified = locate_quote_checked(doc, str(row.get("quote", "")), idxs)
             if not spans:
                 continue
             meta_r = RULES[rid]
+            explanation = str(row.get("explanation", ""))
             result.findings.append(Finding(
                 rule_id=rid, category=meta_r.category, message=meta_r.name, spans=spans,
                 severity=max(1, min(5, int(row.get("severity", meta_r.severity)))),
                 confidence=round(max(0.0, min(1.0, float(row.get("confidence", 0.7)))), 2),
                 scope="sentence" if len(spans) == 1 else "paragraph",
                 suggestion=str(row.get("suggestion", "")) or meta_r.suggestion,
-                action=meta_r.action, detector="llm", evidence=str(row.get("explanation", "")),
+                action=meta_r.action, detector="llm",
+                evidence=explanation if verified else f"Unverified: the quoted text was not found in the cited "
+                                                      f"sentences, so this finding is shown but not scored. {explanation}",
+                # An evidence-based linter doesn't score a claim it can't point to.
+                weight=1.0 if verified else 0.0,
             ))
         for row in data.get("reviews", []):
-            f = by_id.get(str(row.get("finding_id", "")))
+            f = reviewable.get(str(row.get("finding_id", "")))
             if f is not None:
                 f.review = {"verdict": row.get("verdict", "uncertain"), "note": str(row.get("note", ""))[:200]}
         if data.get("summary"):
@@ -340,11 +388,17 @@ def run_llm(doc: Document, local: list[Finding], opts: LLMOptions, *, profile: s
 
     price = PRICING.get(opts.model)
     result.info.update({
-        "ok": bool(result.contributions or result.findings),
+        # "ok" means the whole document was covered. A partial run still contributes what it
+        # returned, but the report stays marked as locally estimated.
+        "ok": chunks_ok == len(chunks),
+        "chunks": len(chunks),
+        "chunks_ok": chunks_ok,
+        "rated_sentences": len(result.contributions),
         "input_tokens": in_tok,
         "output_tokens": out_tok,
         "cost_usd": round(cli_cost, 5) if cli else (round((in_tok * price[0] + out_tok * price[1]) / 1e6, 5) if price else None),
         "summary": " ".join(summaries),
+        "unverified": sum(1 for f in result.findings if f.weight == 0),
         "reviewed": sum(1 for f in local if f.review),
         "dismissed": sum(1 for f in local if f.review and f.review.get("verdict") == "dismiss"),
     })

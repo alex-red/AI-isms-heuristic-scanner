@@ -61,6 +61,38 @@ AI_VOCAB = (
     "optimize", "optimizing", "utilize", "utilizing", "crucially", "importantly", "additionally",
 )
 
+# --- L07: vocabulary of recent Claude models (2025-2026) -------------------------
+# Term -> lift: how many times more often load-bearing's arrived cluster of GitHub PR
+# descriptions uses the word than all other descriptions do (github.com/louisabraham/load-bearing,
+# MIT; analysis of 2026-10-19). Hand-picked from its top 1,000 for words that carry over to prose:
+# code jargon (mutant, sigkill, grep) and function words (nothing, whose, rather) are left out.
+# The style is terse engineering judgement, not the ornate 2023 register of AI_VOCAB.
+AI_VOCAB_2026 = {
+    "vacuous": 18.2, "load-bearing": 17.86, "premise": 16.69, "re-derived": 15.92, "quietly": 15.55,
+    "vacuously": 15.13, "bit-identical": 14.62, "wedged": 14.5, "outright": 14.16, "plainly": 14.03,
+    "restated": 12.98, "falsified": 12.98, "loudly": 12.34, "precisely": 12.13,
+    "provably": 12.01, "tripwire": 11.45, "indistinguishable": 11.33, "asymmetry": 11.31,
+    "refuted": 11.29, "legitimately": 10.04, "papered": 10.02, "carve-out": 10.15,
+    "backstop": 9.96, "byte-identical": 9.89, "deliberately": 9.68, "genuinely": 9.64,
+    "empirically": 9.47, "restating": 9.54, "unresolvable": 9.23, "unmoved": 8.65, "sharpest": 8.64,
+    "chokepoint": 8.27, "structurally": 8.23, "verdict": 8.15, "throwaway": 8.09, "unmeasured": 8.14,
+    "seam": 7.53, "demonstrably": 7.25, "buys": 7.21, "worthless": 7.15, "teeth": 6.89,
+    "hazard": 6.84, "restatement": 6.8, "decisive": 6.48, "lever": 6.59, "faithful": 6.56,
+    "verbatim": 6.54, "honestly": 6.08, "ratchet": 6.09, "latent": 5.93, "earns": 5.78,
+    "mechanically": 5.71, "routinely": 5.61, "byte-for-byte": 5.58, "silently": 5.57, "caveat": 5.47,
+    "smuggled": 5.38, "faithfully": 5.32, "moot": 5.27, "defensible": 5.22, "substrate": 5.22,
+    "plausibly": 5.15, "knob": 5.13, "inert": 5.12, "benign": 5.03, "residue": 4.92, "headroom": 4.9,
+    "falsifiable": 4.9, "unverifiable": 4.88, "orthogonal": 4.83, "wholesale": 4.68,
+    "footgun": 4.33, "blast-radius": 4.26, "belt-and-braces": 4.16,
+    # Judgement and personification: code that refuses, decides, survives, owes. Kept only where
+    # early-2025 descriptions used the word at most once in 570,000 words.
+    "refusing": 18.12, "refusal": 16.51, "remedy": 15.92, "refuses": 15.14, "ruling": 13.56,
+    "rung": 13.28, "refusals": 12.43, "decides": 11.22, "outlives": 10.55, "spellings": 10.32,
+    "unguarded": 10.16, "minted": 9.41, "declares": 8.38, "forbids": 8.11, "contradicts": 7.89,
+    "ungated": 7.81, "re-verified": 7.71, "rulings": 7.39, "verdicts": 7.28, "stand-in": 6.82,
+    "survives": 6.45, "re-measured": 15.22, "re-read": 7.98, "admits": 10.21, "owed": 7.96,
+}
+
 # --- L02: vague marketing adjectives used in stacks ----------------------------
 BUZZ_ADJECTIVES = (
     "innovative", "scalable", "seamless", "robust", "cutting-edge", "next-generation", "next-gen",

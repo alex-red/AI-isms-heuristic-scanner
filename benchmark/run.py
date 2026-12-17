@@ -40,15 +40,35 @@ def load(entry: dict, truncate: int | None = None) -> str | None:
         return None
     text = path.read_text(encoding="utf-8")
     if truncate:
-        # Keep whole paragraphs until about `truncate` words, so long and short samples are comparable.
-        kept, count = [], 0
-        for para in text.split("\n\n"):
-            kept.append(para)
-            count += len(para.split())
-            if count >= truncate:
-                break
-        text = "\n\n".join(kept)
+        text = cut(text, truncate)
     return text
+
+
+_SENT_END = re.compile(r"(?<=[.!?…])[\"”’)\]]*\s+")
+
+
+def cut(text: str, words: int) -> str:
+    """The first ~`words` words, ending at a sentence boundary.
+
+    Whole paragraphs are kept while they fit; the paragraph that crosses the limit is cut after
+    the sentence that reaches it (a 900-word paragraph no longer survives a 250-word cut).
+    """
+    kept, count = [], 0
+    for para in text.split("\n\n"):
+        n = len(para.split())
+        if count + n <= words:
+            kept.append(para)
+            count += n
+            continue
+        part = []
+        for sent in _SENT_END.split(para):
+            part.append(sent)
+            count += len(sent.split())
+            if count >= words:
+                break
+        kept.append(" ".join(part))
+        break
+    return "\n\n".join(kept)
 
 
 def auc(pos: list[float], neg: list[float]) -> float | None:
@@ -78,6 +98,9 @@ def scan(manifest: dict, only_label: str | None, truncate: int | None, ids: list
     def one(item: tuple[dict, str]) -> dict:
         entry, text = item
         report = analyze(text, profile=entry["profile"], source=entry["id"])
+        full = analyze(text, profile=entry["profile"], source=entry["id"], llm=llm) if llm else None
+        if full is not None:
+            score_local, report = report.scores["overall"], full  # every column below describes the same run
         row = {
             "id": entry["id"], "label": entry["label"], "genre": entry["genre"], "profile": entry["profile"],
             "words": report.metrics.get("words") or len(text.split()),
@@ -87,11 +110,11 @@ def scan(manifest: dict, only_label: str | None, truncate: int | None, ids: list
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16],
             "excerpt": excerpt(text),
         }
-        if llm:
-            full = analyze(text, profile=entry["profile"], source=entry["id"], llm=llm)
+        if full is not None:
             info = full.llm or {}
+            row["findings"] = Counter(f.rule_id for f in full.findings if f.weight > 0)
             row.update({
-                "score_local": row["score"], "score": full.scores["overall"], "band": full.scores["band"],
+                "score_local": score_local,
                 "llm_ok": info.get("ok", False), "llm_errors": info.get("errors", []), "llm_cost_usd": info.get("cost_usd"),
                 "llm_summary": info.get("summary", ""), "llm_dismissed": info.get("dismissed", 0),
                 "llm_findings": [{"rule_id": f.rule_id, "severity": f.severity, "confidence": f.confidence,

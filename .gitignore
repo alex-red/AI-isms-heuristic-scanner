@@ -14,3 +14,4 @@ build/
 benchmark/data/
 benchmark/results*.json
 !benchmark/baseline.json
+_site/

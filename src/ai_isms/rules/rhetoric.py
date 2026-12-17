@@ -19,11 +19,33 @@ _NEG = (
 )
 _PRO_IS = rf"(?:it|this|that|they|we|he|she|you)(?:{_A}s|\s+is|{_A}re|\s+are|\s+was|\s+were)"
 
+# A passive with a place or time ("It is created on first run") reports a fact; it doesn't correct one.
+_NOT_PASSIVE_FACT = (
+    r"(?!\s+\w+(?:ed|en)\s+(?:on|in|at|by|when|if|from|during|after|before|automatically|later|once|only)\b)"
+)
+_MORE_THAN_LIMIT = (
+    r"(?!\s+(?:dozen|hundred|thousand|million|billion|few|couple|third|quarter|half|year|week|day|month|decade|"
+    r"mile|meter|metre|percent|minute|hour|second|\d))"
+)
+
 CONTRAST_PATTERNS = [
-    # "It's not X, it's Y" / "AI isn't just X — it's Y" / "This is not about X. It's about Y."
+    # "It's not X, it's Y" / "AI isn't just X — it's Y" / "This is not about X; it's about Y."
     re.compile(
         rf"\b[\w\-]+{_NEG}\s+(?:(?:just|only|merely|simply|about|really)\s+)*[^.!?;\n—–]{{1,80}}?"
-        rf"(?:\s*[.;:—–]\s*|\s*,\s*|\s+-{{1,2}}\s+)(?:but\s+)?{_PRO_IS}\b",
+        rf"(?:\s*[;:—–]\s*|\s*,\s*|\s+-{{1,2}}\s+)(?:but\s+)?{_PRO_IS}\b",
+        re.I,
+    ),
+    # The same across a sentence break ("This is not about X. It's about Y."), unless the second
+    # sentence is a plain passive fact ("The file wasn't found. It is created on first run.").
+    re.compile(
+        rf"\b[\w\-]+{_NEG}\s+(?:(?:just|only|merely|simply|about|really)\s+)*[^.!?;\n—–]{{1,80}}?"
+        rf"\.\s+(?:but\s+)?{_PRO_IS}\b{_NOT_PASSIVE_FACT}",
+        re.I,
+    ),
+    # "X is more than just Y" / "more than a tool"
+    re.compile(
+        rf"\b(?:is|are|was|were|{_A}s|{_A}re|becomes?|became)\s+(?:so\s+|much\s+|far\s+)*more\s+than\s+"
+        rf"(?:just|merely|simply|a|an){_MORE_THAN_LIMIT}\b",
         re.I,
     ),
     # "not just X, but (also) Y"
@@ -198,7 +220,7 @@ def r05(doc: Document, ctx: Context) -> list[Finding]:
         last = doc.sentences[p.sentences[-1]]
         if last.n_words > 9:
             continue
-        txt = last.text.strip().strip("*_")
+        txt = doc.masked_text(last).strip().strip("*_")
         if _CLOSER.search(txt):
             out.append(make("R05", [(last.start, last.end)], confidence=0.85))
         elif len(p.sentences) == 1 and last.n_words <= 6 and k > 0 and _CLOSER_START.match(txt):
@@ -226,3 +248,47 @@ def r06(doc: Document, ctx: Context) -> list[Finding]:
             message=f"Binary framing used {len(spans)}× across {len(paras)} paragraphs",
         )]
     return []
+
+
+_PARTICIPLE = re.compile(
+    r",\s+(?:thereby\s+|further\s+|ultimately\s+)?(highlighting|underscoring|emphasi[sz]ing|reflecting|showcasing|"
+    r"demonstrating|illustrating|symboli[sz]ing|signal(?:l)?ing|cementing|solidifying|reinforcing|reaffirming|"
+    r"marking|signifying|testifying\s+to|paving\s+the\s+way\s+for|serving\s+as)\s+([^.!?;\n]{3,140}?)(?=[.!?;]|$)",
+    re.I | re.M,
+)
+_SIGNIFICANCE_OBJ = re.compile(
+    r"\b(importance|significance|role|commitment|legacy|enduring|vital|crucial|pivotal|growing|need\s+for|value\s+of|"
+    r"power\s+of|potential|dedication|resilience|impact|status|place\s+in|reputation|testament|reminder|shift|"
+    r"era|turning\s+point|milestone|future|transformative|profound|deep|rich|unique|broader|ongoing)\b",
+    re.I,
+)
+
+
+@rule(
+    "R07", "Participial significance tack-on", CAT, 3,
+    "A trailing \"-ing\" clause that tells the reader what something means instead of showing it (\"…, highlighting "
+    "the importance of community\"; \"…, underscoring its enduring legacy\"). Instruction-tuned models use present "
+    "participial clauses several times more often than people do (Reinhart et al., PNAS 2025), and Wikipedia editors "
+    "list this \"superficial analysis\" among the signs of AI writing.",
+    "End the sentence at the fact. If the significance matters, give the evidence for it in its own sentence.",
+    "remove",
+)
+def r07(doc: Document, ctx: Context) -> list[Finding]:
+    hits = []
+    for m in doc.finditer(_PARTICIPLE, prose_only=True):
+        strong = bool(_SIGNIFICANCE_OBJ.search(m.group(2)))
+        hits.append((m.start() + 1, m.end(), strong, m.group(1).lower()))
+    repeated = len(hits) >= 2
+    out = []
+    for a, b, strong, verb in hits:
+        if not strong and not repeated:
+            continue  # a single descriptive participle ("…, reflecting the light") is ordinary prose
+        while a < b and doc.masked[a].isspace():
+            a += 1
+        out.append(make(
+            "R07", [(a, b)], severity=3 if strong else 2,
+            confidence=(0.8 if strong else 0.5) + (0.05 if repeated else 0.0),
+            message="Participial significance tack-on" if strong else "Trailing participial commentary",
+            evidence=f"“{verb}” clause appended to the sentence" + (f"; {len(hits)} in this text." if repeated else "."),
+        ))
+    return out

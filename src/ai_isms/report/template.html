@@ -353,7 +353,7 @@ const U = i => CP[Math.max(0, Math.min(i, CP.length - 1))];
 const conv = o => ({ ...o, start: U(o.start), end: U(o.end) });
 const PARAS = D.paragraphs.map(conv);
 const SENTS = D.sentences.map(conv);
-const findings = D.findings.map(f => ({ ...f, spans: f.spans.map(conv), dismissed: !!(f.review && f.review.verdict === "dismiss"),
+const findings = D.findings.map(f => ({ ...f, spans: f.spans.map(conv), dismissed: !!(f.review && f.review.verdict === "dismiss") || (f.detector === "llm" && f.weight === 0),
   impact: f.severity * f.confidence * (f.weight || 0) }));
 const byId = Object.fromEntries(findings.map(f => [f.id, f]));
 

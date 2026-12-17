@@ -8,7 +8,8 @@ from functools import lru_cache
 from ..lexicon import ABSTRACT_NOUNS
 from ..text import WORD_RE, Document, Sentence, normalize_apostrophes
 
-NUM_RE = re.compile(r"\d")
+# A number is one signal however many digits it has ("2026" is one detail, not four).
+NUM_RE = re.compile(r"\d+(?:[.,:/]\d+)*%?")
 QUOTE_RE = re.compile(r"[\"“][^\"”\n]{3,}[\"”]")
 EXAMPLE_RE = re.compile(r"\b(for example|for instance|e\.g\.|such as|i\.e\.|specifically|namely)\b", re.I)
 # Acronyms of 3+ letters (API, HTTP), dotted/slashed identifiers, camelCase.
@@ -30,15 +31,19 @@ def merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
 
 def specifics(doc: Document, s: Sentence) -> int:
-    """Count concrete-detail signals in a sentence: numbers, names, quotes, code, examples."""
+    """Count concrete-detail indicators in a sentence: numbers, names, quotes, code, examples.
+
+    These are surface indicators, not evidence that a claim is supported: a number can be
+    meaningless and a causal explanation can have none. Rules use them only to hold back.
+    """
     seg = doc.masked[s.start : s.end]
     n = 0
     n += min(2, len(NUM_RE.findall(seg)))
-    n += len(QUOTE_RE.findall(doc.text[s.start : s.end]))
+    n += len(QUOTE_RE.findall(seg))
     n += len(EXAMPLE_RE.findall(seg))
     n += len(TECH_TOKEN_RE.findall(seg))
-    # Masked (code / URL) regions inside the sentence count as concrete.
-    n += sum(1 for a, b in doc.protected if s.start <= a < s.end)
+    # Code and URLs inside the sentence count as concrete; invisible markup (comments, entities) doesn't.
+    n += doc.concrete_in(s.start, s.end)
     # Proper nouns: capitalised words mid-clause (not after a label colon, bullet bold, or quote).
     for k, m in enumerate(WORD_RE.finditer(seg)):
         w = m.group(0)

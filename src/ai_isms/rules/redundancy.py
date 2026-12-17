@@ -39,6 +39,23 @@ def _cos(a: dict[str, float], b: dict[str, float]) -> float:
     return sum(x * b.get(t, 0.0) for t, x in a.items())
 
 
+_NEGATORS = {"not", "no", "never", "none", "nor", "cannot", "without", "neither", "nothing", "nobody"}
+_MODALS = {"must", "may", "might", "can", "could", "should", "shall", "will", "would", "cannot"}
+_NUM = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def _commitments(text: str, words: list[str]) -> tuple[bool, frozenset[str], frozenset[str]]:
+    """What a sentence commits to beyond its topic words: polarity, modality and numbers.
+
+    Content-word similarity ignores these, so "must accept" and "must not accept" look identical.
+    Two sentences that differ here say different things, however many words they share.
+    """
+    low = [w.lower().replace("’", "'") for w in words]
+    neg = sum(1 for w in low if w in _NEGATORS or w.endswith("n't")) % 2 == 1
+    modals = frozenset(w for w in low if w in _MODALS or w in ("can't", "won't", "shouldn't", "mustn't"))
+    return neg, modals, frozenset(_NUM.findall(text))
+
+
 @rule(
     "D01", "Near-duplicate sentence", CAT, 4,
     "Two sentences that make the same point in nearly the same words.",
@@ -49,6 +66,7 @@ def d01(doc: Document, ctx: Context) -> list[Finding]:
     sents = [s for s in doc.sentences if doc.paragraphs[s.para].kind in ("prose", "quote", "list_item")]
     stems = [content_stems(s.words) for s in sents]
     vecs = _tfidf(stems)
+    commit = [_commitments(doc.masked_text(s), s.words) for s in sents]
     thresh = ctx.t("D01.cosine", 0.55)
     window = int(ctx.t("D01.window", 15))
     out = []
@@ -60,12 +78,14 @@ def d01(doc: Document, ctx: Context) -> list[Finding]:
             if len(set(stems[j])) < 4 or j in used:
                 continue
             c = _cos(vecs[i], vecs[j])
+            if c >= thresh and commit[i] != commit[j]:
+                continue  # same topic words, different claim (negated, different modal or number)
             if c >= thresh:
                 shared = sorted(set(stems[i]) & set(stems[j]))
                 out.append(make(
                     "D01", [(sents[i].start, sents[i].end), (sents[j].start, sents[j].end)], scope="sentence",
                     severity=4 if c >= 0.75 else 3, confidence=min(0.9, 0.45 + (c - thresh) * 1.5),
-                    message=f"Sentences {i + 1} and {j + 1} repeat each other (similarity {c:.2f})",
+                    message=f"Sentences {sents[i].index + 1} and {sents[j].index + 1} repeat each other (similarity {c:.2f})",
                     evidence="Shared terms: " + ", ".join(shared[:10]),
                 ))
                 used.add(j)
@@ -80,14 +100,18 @@ def d01(doc: Document, ctx: Context) -> list[Finding]:
     "consolidate", "lexical",
 )
 def d02(doc: Document, ctx: Context) -> list[Finding]:
-    seen: set[str] = set()
+    # Compare with the last few paragraphs, not the whole document: a long technical text
+    # rightly reuses its terms, and late paragraphs shouldn't be penalised for coming late.
+    history: list[set[str]] = []
     out = []
     limit = ctx.t("D02.novelty", 0.35)
+    window = max(1, int(ctx.t("D02.window", 6)))
     for p in doc.paragraphs:
         if p.kind not in ("prose", "quote", "list_item"):
             continue
         words = [w for i in p.sentences for w in doc.sentences[i].words]
         st = set(content_stems(words))
+        seen = set().union(*history[-window:]) if history else set()
         if len(words) >= 25 and seen and st:
             novelty = len(st - seen) / len(st)
             if novelty < limit:
@@ -97,7 +121,7 @@ def d02(doc: Document, ctx: Context) -> list[Finding]:
                     message=f"Paragraph is {1 - novelty:.0%} recycled vocabulary",
                     evidence=f"Only {len(st - seen)} of {len(st)} content words are new.",
                 ))
-        seen |= st
+        history.append(st)
     return out
 
 
@@ -122,8 +146,10 @@ def d03(doc: Document, ctx: Context) -> list[Finding]:
     block: list = []
     for k in range(len(paras) - 1, -1, -1):
         p = paras[k]
-        if p.kind == "heading" and _RECAP_HEAD.search(doc.text[p.start:p.end]):
-            block = [q for q in paras[k + 1:] if q.kind != "heading"]
+        if p.kind == "heading" and _RECAP_HEAD.search(doc.masked[p.start:p.end]):
+            # A "## Summary" that opens a PR description is an abstract, not a closing recap.
+            if sum(1 for q in paras[:k] if q.kind != "heading") >= 2:
+                block = [q for q in paras[k + 1:] if q.kind != "heading"]
             break
     if not block:
         last = [p for p in paras if p.kind == "prose"]

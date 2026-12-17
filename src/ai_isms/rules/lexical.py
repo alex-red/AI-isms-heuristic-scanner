@@ -1,21 +1,42 @@
-"""B. Generic language and lexical clichés (L01-L06)."""
+"""B. Generic language and lexical clichés (L01-L07)."""
 
 from __future__ import annotations
 
+import math
 import re
 
 from ..lexicon import (
-    AI_VOCAB, BUZZ_ADJECTIVES, CLICHE_METAPHORS, INTENSIFIERS, SCENE_SETTING,
+    AI_VOCAB, AI_VOCAB_2026, BUZZ_ADJECTIVES, CLICHE_METAPHORS, INTENSIFIERS, SCENE_SETTING,
     SENTENCE_INITIAL_TRANSITIONS, STOCK_TRANSITIONS, compile_phrases,
 )
 from ..models import Finding
-from ..text import Document
+from ..text import Document, normalize_apostrophes, stem
 from . import Context, make, rule
 from ._util import is_sentence_start, per_n_words
 
 CAT = "generic_vocabulary"
 
 _AI_VOCAB = compile_phrases(AI_VOCAB)
+
+
+def _clusters(hits: list[tuple[int, str, int, int]], window: int, need: int) -> list[list[tuple[int, str, int, int]]]:
+    """Greedy left-to-right windows of `window` words holding at least `need` distinct terms.
+
+    `hits` are (word index, term key, start, end). Terms are compared by key, so pass a lemma-like
+    key (stem) when inflections should count once: "delve, delves, delving" is one word used three times.
+    """
+    out = []
+    i = 0
+    while i < len(hits):
+        j = i
+        while j < len(hits) and hits[j][0] - hits[i][0] < window:
+            j += 1
+        if len({h[1] for h in hits[i:j]}) >= need:
+            out.append(hits[i:j])
+            i = j
+        else:
+            i += 1
+    return out
 
 
 @rule(
@@ -26,29 +47,21 @@ _AI_VOCAB = compile_phrases(AI_VOCAB)
     "vary", "lexical",
 )
 def l01(doc: Document, ctx: Context) -> list[Finding]:
-    hits = [(doc.word_index_at(m.start()), m.group(0).lower(), m.start(), m.end())
+    hits = [(doc.word_index_at(m.start()), stem(m.group(0)), m.start(), m.end())
             for m in doc.finditer(_AI_VOCAB, prose_only=True)]
     window = int(ctx.t("L01.window", 150))
     need = int(ctx.t("L01.distinct", 3))
     out = []
-    i = 0
-    while i < len(hits):
-        j = i
-        while j < len(hits) and hits[j][0] - hits[i][0] < window:
-            j += 1
-        group = hits[i:j]
+    for group in _clusters(hits, window, need):
         distinct = {h[1] for h in group}
-        if len(distinct) >= need:
-            out.append(make(
-                "L01", [(h[2], h[3]) for h in group],
-                severity=3 if len(distinct) >= need + 3 else 2,
-                confidence=min(0.9, 0.55 + 0.07 * (len(distinct) - need)),
-                message=f"AI-associated vocabulary cluster ({len(distinct)} distinct terms within ~{window} words)",
-                evidence="Terms: " + ", ".join(sorted(distinct)),
-            ))
-            i = j
-        else:
-            i += 1
+        words = sorted({doc.text[h[2]:h[3]].lower() for h in group})
+        out.append(make(
+            "L01", [(h[2], h[3]) for h in group],
+            severity=3 if len(distinct) >= need + 3 else 2,
+            confidence=min(0.9, 0.55 + 0.07 * (len(distinct) - need)),
+            message=f"AI-associated vocabulary cluster ({len(distinct)} distinct terms within ~{window} words)",
+            evidence="Terms: " + ", ".join(words),
+        ))
     return out
 
 
@@ -69,7 +82,7 @@ def l02(doc: Document, ctx: Context) -> list[Finding]:
     def flush() -> None:
         if len(group) >= 2:
             s = doc.sentence_at(group[0][1])
-            has_number = bool(s and re.search(r"\d", s.text))
+            has_number = bool(s and re.search(r"\d", doc.masked_text(s)))
             size = len(group)
             if size >= 3 or (group[-1][0] - group[0][0] <= 2):
                 out.append(make(
@@ -101,7 +114,7 @@ _SCENE = compile_phrases(SCENE_SETTING)
 )
 def l03(doc: Document, ctx: Context) -> list[Finding]:
     out = []
-    for m in doc.finditer(_SCENE):
+    for m in doc.finditer(_SCENE, prose_only=True):
         s = doc.sentence_at(m.start())
         opening = s is not None and (s.index == 0 or doc.paragraphs[s.para].sentences[0] == s.index)
         out.append(make("L03", [(m.start(), m.end())], severity=3 if opening else 2,
@@ -166,3 +179,38 @@ def l06(doc: Document, ctx: Context) -> list[Finding]:
     hits = list(doc.finditer(_METAPHOR, prose_only=True))
     many = len(hits) >= 3
     return [make("L06", [(m.start(), m.end())], severity=2, confidence=0.75 if many else 0.6) for m in hits]
+
+
+_AI_VOCAB_2026 = compile_phrases(list(AI_VOCAB_2026))
+_LIFT_2026 = {normalize_apostrophes(k.lower()): v for k, v in AI_VOCAB_2026.items()}
+
+
+@rule(
+    "L07", "Terse-judgement vocabulary cluster", CAT, 2,
+    "Several words of the terse, judgemental register that spread through writing in 2025-26 (load-bearing, "
+    "quietly, plainly, verdict, refuses, seam…) close together. The list and weights come from GitHub pull request "
+    "descriptions, so it is strongest on engineering prose and weaker elsewhere. Single words are never flagged.",
+    "Check each one: say what the code or claim actually does instead of how it holds up, refuses or survives.",
+    "vary", "lexical",
+)
+def l07(doc: Document, ctx: Context) -> list[Finding]:
+    hits = []
+    for m in doc.finditer(_AI_VOCAB_2026, prose_only=True):
+        key = normalize_apostrophes(m.group(0).lower())
+        if key in _LIFT_2026:  # Unicode case folding can match forms that aren't dictionary keys ("premıse")
+            hits.append((doc.word_index_at(m.start()), key, m.start(), m.end()))
+    window = int(ctx.t("L07.window", 200))
+    need = int(ctx.t("L07.distinct", 3))
+    out = []
+    for group in _clusters(hits, window, need):
+        distinct = sorted({h[1] for h in group})
+        # Weight by lift: load-bearing (18x) says more than wholesale (5x).
+        weight = sum(math.log(_LIFT_2026[w]) for w in distinct) / math.log(10)
+        out.append(make(
+            "L07", [(h[2], h[3]) for h in group],
+            severity=3 if len(distinct) >= need + 3 else 2,
+            confidence=min(0.9, 0.35 + 0.08 * weight),
+            message=f"Terse-judgement vocabulary: {len(distinct)} distinct terms within ~{window} words",
+            evidence="Terms: " + ", ".join(distinct),
+        ))
+    return out

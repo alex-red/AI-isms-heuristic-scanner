@@ -33,7 +33,13 @@ def band(score: float) -> tuple[str, str]:
 
 
 def finding_points(f: Finding, words: int) -> float:
-    base = SEV_POINTS.get(f.severity, 1.0) * f.confidence * f.weight
+    """Points one finding adds to its dimension.
+
+    Span findings are counted per 100 words, so they measure how often a problem occurs.
+    Document findings already describe a rate (dashes per 250 words, hedges per sentence…),
+    so they are not divided again.
+    """
+    base = SEV_POINTS.get(f.severity, 1.0) * f.confidence * f.weight * f.scale
     if f.scope == "document":
         return base * 1.2
     return base / max(words / 100.0, 1.0)
@@ -47,9 +53,10 @@ def score(findings: list[Finding], sentences: list[SentenceNote], words: int, *,
         pts[f.category] += p
         by_rule[f.rule_id] += p
 
+    # The share of non-contributing sentences is reported, not scored: every point in the score
+    # must trace back to a finding the reader can see (and switch off with --disable / --only).
     scored = [s for s in sentences if s.words >= 3]
     zero_share = sum(1 for s in scored if s.contribution == 0) / len(scored) if scored else 0.0
-    pts["semantic_emptiness"] += 12.0 * zero_share * (1.0 if llm else 0.5)
 
     dims = {}
     for key, meta in DIMENSIONS.items():
@@ -58,16 +65,16 @@ def score(findings: list[Finding], sentences: list[SentenceNote], words: int, *,
             "score": round(val, 1),
             "points": round(pts[key], 2),
             "weight": meta["weight"],
-            "count": sum(1 for f in findings if f.category == key),
+            "count": sum(1 for f in findings if f.category == key and f.weight > 0),
             "estimated": key in ("semantic_emptiness", "repetition") and not llm,
         }
 
-    overall = sum(d["score"] * d["weight"] for d in dims.values())
+    overall = round(sum(d["score"] * d["weight"] for d in dims.values()), 1)
     graded = words >= MIN_WORDS_FOR_SCORE
-    name, blurb = band(overall)
+    name, blurb = band(overall)  # band the displayed (rounded) value, so 12.0 is never "Clean"
     top = sorted(by_rule.items(), key=lambda kv: -kv[1])[:5]
     return {
-        "overall": round(overall, 1) if graded else None,
+        "overall": overall if graded else None,
         "band": name if graded else "Ungraded",
         "band_blurb": blurb if graded else f"Too short to grade reliably (<{MIN_WORDS_FOR_SCORE} words); findings shown only.",
         "dimensions": dims,
